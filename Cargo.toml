@@ -1,0 +1,20 @@
+[package]
+name = "tinymouse"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.77"
+description = "Minimal global mouse button remapper for Windows 11"
+license = "MIT"
+readme = "README.md"
+publish = false
+
+[[bin]]
+name = "TinyMouse"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

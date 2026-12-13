@@ -1,0 +1,7 @@
+* text=auto
+*.vbs text eol=crlf
+*.ini text eol=crlf
+*.exe binary
+*.jpg binary
+*.png binary
+*.ico binary

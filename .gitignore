@@ -1,0 +1,21 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# Local release artifact
+/dist/
+
+# Logs and temporary files
+*.log
+*.tmp
+*.bak
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# The root TinyMouse.exe is intentionally kept so the repository can be used
+# as a portable folder. Prefer GitHub Releases if you do not want binaries in
+# the history; in that case add `*.exe` here.
