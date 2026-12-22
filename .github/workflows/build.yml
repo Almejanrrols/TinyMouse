@@ -17,18 +17,52 @@ jobs:
       - name: Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Test
+      - name: Test TinyMouse
         run: cargo test --locked
 
-      - name: Build
+      - name: Build TinyMouse
         run: cargo build --release --locked
+
+      - name: Verify embedded icon
+        shell: pwsh
+        run: |
+          $bytes = [System.IO.File]::ReadAllBytes("target/release/TinyMouse.exe")
+          $pe = [BitConverter]::ToInt32($bytes, 0x3C)
+          $optional = $pe + 24
+          $magic = [BitConverter]::ToUInt16($bytes, $optional)
+          $directories = $optional + $(if ($magic -eq 0x20B) { 112 } else { 96 })
+          $resourceRva = [BitConverter]::ToUInt32($bytes, $directories + 2 * 8)
+          if ($resourceRva -eq 0) { throw "TinyMouse.exe has no resource directory; icon not embedded" }
+          Write-Host ("Resource directory at RVA 0x{0:X}" -f $resourceRva)
+
+      - name: Generate installer payload
+        shell: pwsh
+        run: |
+          Copy-Item -Path target/release/TinyMouse.exe -Destination installer/payload/TinyMouse.exe -Force
+          ./installer/make-payload.ps1
+
+      - name: Test installer
+        run: cargo test --locked --manifest-path installer/Cargo.toml
+
+      - name: Build installer
+        run: cargo build --release --locked --manifest-path installer/Cargo.toml
+
+      - name: Verify installer manifest
+        shell: pwsh
+        run: |
+          $bytes = [System.IO.File]::ReadAllBytes("installer/target/release/TinyMouse-Setup.exe")
+          $text = [System.Text.Encoding]::ASCII.GetString($bytes)
+          if (-not $text.Contains("requireAdministrator")) { throw "TinyMouse-Setup.exe has no requireAdministrator manifest" }
+          if (-not $text.Contains("TinyMouse.Setup")) { throw "TinyMouse-Setup.exe has no installer manifest" }
+          Write-Host "Installer manifest embedded (requireAdministrator)."
 
       - name: Prepare artifact
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Path dist -Force | Out-Null
           Copy-Item -Path target/release/TinyMouse.exe -Destination dist/
-          Copy-Item -Path config.ini, close.vbs, startup-add.vbs, startup-remove.vbs, mouse-buttons.jpg -Destination dist/
+          Copy-Item -Path installer/target/release/TinyMouse-Setup.exe -Destination dist/
+          Copy-Item -Path config.ini, close.vbs, startup-add.vbs, startup-remove.vbs, mouse-buttons.png -Destination dist/
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

@@ -1,0 +1,24 @@
+[package]
+name = "tinymouse-installer"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.77"
+description = "Instalador ligero para TinyMouse"
+license = "MIT"
+publish = false
+build = "build.rs"
+
+[[bin]]
+name = "TinyMouse-Setup"
+path = "src/main.rs"
+
+[dependencies]
+# Solo se usa el decodificador 7z (LZMA/LZMA2); sin compresor ni cifrado.
+sevenz-rust = { version = "0.6.1", default-features = false }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

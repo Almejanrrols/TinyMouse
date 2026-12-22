@@ -48,6 +48,7 @@ use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::OnceLock;
 
@@ -96,7 +97,15 @@ const WM_INPUT: u32 = 0x00FF;
 const RIDEV_INPUTSINK: u32 = 0x0000_0100;
 const RID_INPUT: u32 = 0x1000_0003;
 const RIDI_DEVICENAME: u32 = 0x2000_0007;
+const RIDI_DEVICEINFO: u32 = 0x2000_000B;
 const RIM_TYPEMOUSE: u32 = 0;
+const RIM_TYPEHID: u32 = 2;
+const HID_USAGE_PAGE_DIGITIZER: u16 = 0x000D;
+const HID_USAGE_DIGITIZER_TOUCH_PAD: u16 = 0x0005;
+
+const DEVPROP_TYPE_STRING: u32 = 0x0000_0012;
+const DEVPROP_TYPE_GUID: u32 = 0x0000_000D;
+const DEVPROP_TYPE_STRING_LIST: u32 = 0x0000_2012;
 
 const RI_MOUSE_LEFT_BUTTON_DOWN: u16 = 0x0001;
 const RI_MOUSE_LEFT_BUTTON_UP: u16 = 0x0002;
@@ -201,6 +210,92 @@ struct RawInput {
 }
 
 #[repr(C)]
+#[derive(Clone, Copy)]
+struct RawInputDeviceList {
+    h_device: HANDLE,
+    dw_type: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RidDeviceInfoHid {
+    vendor_id: u32,
+    product_id: u32,
+    version_number: u32,
+    usage_page: u16,
+    usage: u16,
+}
+
+/// `RID_DEVICE_INFO`: 8-byte header plus a union whose largest member is the
+/// 24-byte keyboard info, so the total size is 32 bytes.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RidDeviceInfo {
+    cb_size: u32,
+    dw_type: u32,
+    hid: RidDeviceInfoHid,
+    _union_tail: [u32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Guid {
+    data1: u32,
+    data2: u16,
+    data3: u16,
+    data4: [u8; 8],
+}
+
+#[repr(C)]
+struct DevPropKey {
+    fmtid: Guid,
+    pid: u32,
+}
+
+#[repr(C)]
+struct SpDevInfoData {
+    cb_size: u32,
+    class_guid: Guid,
+    dev_inst: u32,
+    reserved: usize,
+}
+
+const DEVPKEY_DEVICE_FMTID: Guid = Guid {
+    data1: 0xA45C_254E,
+    data2: 0xDF1C,
+    data3: 0x4EFD,
+    data4: [0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0],
+};
+
+const DEVPKEY_DEVICE_DEVICEDESC: DevPropKey = DevPropKey {
+    fmtid: DEVPKEY_DEVICE_FMTID,
+    pid: 2,
+};
+const DEVPKEY_DEVICE_HARDWAREIDS: DevPropKey = DevPropKey {
+    fmtid: DEVPKEY_DEVICE_FMTID,
+    pid: 3,
+};
+const DEVPKEY_DEVICE_COMPATIBLEIDS: DevPropKey = DevPropKey {
+    fmtid: DEVPKEY_DEVICE_FMTID,
+    pid: 4,
+};
+const DEVPKEY_DEVICE_FRIENDLYNAME: DevPropKey = DevPropKey {
+    fmtid: DEVPKEY_DEVICE_FMTID,
+    pid: 14,
+};
+
+const DEVPKEY_CONTAINER_FMTID: Guid = Guid {
+    data1: 0x8C7E_D206,
+    data2: 0x3F8A,
+    data3: 0x4827,
+    data4: [0xB3, 0xAB, 0xAE, 0x9E, 0x1F, 0xAE, 0xFC, 0x6C],
+};
+const DEVPKEY_DEVICE_CONTAINERID: DevPropKey = DevPropKey {
+    fmtid: DEVPKEY_CONTAINER_FMTID,
+    pid: 2,
+};
+
+#[repr(C)]
 struct WndClassW {
     style: u32,
     lpfn_wnd_proc: Option<WndProc>,
@@ -256,6 +351,34 @@ extern "system" {
         data: *mut c_void,
         size: *mut u32,
     ) -> u32;
+    fn GetRawInputDeviceList(
+        device_list: *mut RawInputDeviceList,
+        count: *mut u32,
+        size: u32,
+    ) -> u32;
+}
+
+#[link(name = "setupapi")]
+extern "system" {
+    fn SetupDiCreateDeviceInfoList(class_guid: *const Guid, hwnd_parent: *mut c_void) -> *mut c_void;
+    fn SetupDiOpenDeviceInfoW(
+        device_info_set: *mut c_void,
+        device_instance_id: *const u16,
+        hwnd_parent: *mut c_void,
+        open_flags: u32,
+        device_info_data: *mut SpDevInfoData,
+    ) -> i32;
+    fn SetupDiGetDevicePropertyW(
+        device_info_set: *mut c_void,
+        device_info_data: *const SpDevInfoData,
+        property_key: *const DevPropKey,
+        property_type: *mut u32,
+        property_buffer: *mut u8,
+        property_buffer_size: u32,
+        required_size: *mut u32,
+        flags: u32,
+    ) -> i32;
+    fn SetupDiDestroyDeviceInfoList(device_info_set: *mut c_void) -> i32;
 }
 
 
@@ -526,7 +649,7 @@ fn parse_config(text: &str) -> DeviceConfig {
                 // cannot separate entries here.
                 let patterns: Vec<String> = value
                     .split(',')
-                    .map(|pattern| pattern.trim().to_ascii_lowercase())
+                    .map(|pattern| pattern.trim().to_lowercase())
                     .filter(|pattern| !pattern.is_empty())
                     .collect();
                 if !patterns.is_empty() {
@@ -585,17 +708,39 @@ fn parse_config(text: &str) -> DeviceConfig {
 
 fn default_touchpad_patterns() -> Vec<String> {
     [
+        // Generic names used by drivers and PnP descriptions in several
+        // languages. These are checked against both the raw interface name
+        // and the device description reported by Windows.
         "touchpad",
         "touch pad",
         "trackpad",
         "track pad",
-        "syna",
+        "clickpad",
+        "click pad",
+        "smart-pad",
+        "smartpad",
+        "pointing-device",
+        "pointing device",
+        "panel tactil",
+        "panel táctil",
+        "alfombrilla",
+        "pavé tactile",
+        "pave tactile",
+        // Touchpad vendors and ACPI prefixes. Windows often reports a
+        // generic "HID-compliant mouse" for the mouse collection, while the
+        // PnP description or hardware IDs still carry the touchpad maker.
         "synaptics",
+        "syna",
         "elan",
+        "etd",
         "alps",
+        "aui",
         "cirque",
         "goodix",
         "focaltech",
+        "sentelic",
+        "fingersensing",
+        "cypress",
         // Common touchpad vendor USB IDs. The raw input device name contains
         // the HID interface path, not always a human-readable product name.
         "vid_04f3", // ELAN
@@ -765,25 +910,121 @@ static mut MAPPER: Mapper = Mapper::empty();
 //
 // WH_MOUSE_LL does not report which device generated an event. A hidden
 // message-only window receives WM_INPUT in parallel and maps the raw device
-// handle to a name. The name is classified as touchpad or mouse. The low-level
-// hook then uses the most recent matching raw button event (or the last device)
-// to choose the device-specific section.
+// handle to a device kind. The low-level hook then uses the matching raw button
+// event (or the most recent device) to choose the device-specific section.
 //
-// This is a best-effort user-mode bridge: a kernel filter driver would be
-// required for a guaranteed per-device mapping. See docs/RAW-INPUT-DRIVER.md.
+// A device is identified as a touchpad when any of these generic signals is
+// present, so no per-PC configuration is required:
+// * WM_INPUT has a NULL hDevice: Windows reports precision touchpad input that
+//   way (see RAWINPUTHEADER documentation), so it is a touchpad when a HID
+//   digitizer touch-pad collection (usage page 0x0D, usage 0x05) exists.
+// * The raw device is itself a HID digitizer touch-pad collection.
+// * The device belongs to the same PnP container as a precision touchpad.
+// * Its raw name, PnP device description/friendly name, hardware IDs or
+//   compatible IDs match a touchpad pattern (vendors, "TouchPad", etc.).
+// * It is an ACPI-enumerated pointing device with a vendor-specific hardware
+//   ID (integrated laptop touchpads). Generic ACPI PNP0Fxx PS/2 mice stay mice.
+//
+// This is still a best-effort user-mode bridge: a kernel filter driver would
+// be required for a guaranteed per-device mapping. See docs/RAW-INPUT-DRIVER.md.
 
 static TOUCHPAD_PATTERNS: OnceLock<Vec<String>> = OnceLock::new();
+static DEFAULT_TOUCHPAD_PATTERNS: OnceLock<Vec<String>> = OnceLock::new();
+static PTP_CONTAINERS: OnceLock<Vec<Guid>> = OnceLock::new();
+static HAS_PRECISION_TOUCHPAD: AtomicBool = AtomicBool::new(false);
 
-fn device_kind_from_name(name: &str, patterns: &[String]) -> DeviceKind {
-    let lower = name.to_ascii_lowercase();
-    if patterns.iter().any(|pattern| lower.contains(pattern)) {
+fn touchpad_patterns() -> &'static [String] {
+    TOUCHPAD_PATTERNS
+        .get()
+        .or_else(|| Some(DEFAULT_TOUCHPAD_PATTERNS.get_or_init(default_touchpad_patterns)))
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+}
+
+/// How Windows reports a precision touchpad's button events: `hDevice` is NULL.
+/// Only treat NULL as a touchpad when the system actually exposes a precision
+/// touchpad digitizer; otherwise it may be remote-desktop or other synthetic
+/// input and the global section must be used.
+fn null_handle_device(has_precision_touchpad: bool) -> DeviceKind {
+    if has_precision_touchpad {
         DeviceKind::Touchpad
     } else {
-        DeviceKind::Mouse
+        DeviceKind::Unknown
     }
 }
 
-unsafe fn classify_raw_device(handle: usize) -> DeviceKind {
+#[derive(Clone, Debug, Default)]
+struct DeviceIdentity {
+    raw_name: String,
+    descriptions: Vec<String>,
+    hardware_ids: Vec<String>,
+    compatible_ids: Vec<String>,
+    /// ACPI-enumerated pointing device with a vendor-specific hardware ID.
+    acpi_builtin: bool,
+    /// Shares a PnP container with a precision touchpad digitizer.
+    shares_ptp_container: bool,
+}
+
+impl DeviceIdentity {
+    fn matches_patterns(&self, patterns: &[String]) -> bool {
+        let mut text = self.raw_name.to_lowercase();
+        for item in self
+            .descriptions
+            .iter()
+            .chain(self.hardware_ids.iter())
+            .chain(self.compatible_ids.iter())
+        {
+            text.push('\n');
+            text.push_str(&item.to_lowercase());
+        }
+        patterns
+            .iter()
+            .any(|pattern| !pattern.is_empty() && text.contains(pattern.as_str()))
+    }
+
+    fn classify(&self, patterns: &[String]) -> DeviceKind {
+        if self.shares_ptp_container || self.acpi_builtin || self.matches_patterns(patterns) {
+            DeviceKind::Touchpad
+        } else {
+            DeviceKind::Mouse
+        }
+    }
+}
+
+#[cfg(test)]
+fn device_kind_from_name(name: &str, patterns: &[String]) -> DeviceKind {
+    DeviceIdentity {
+        raw_name: name.to_string(),
+        ..DeviceIdentity::default()
+    }
+    .classify(patterns)
+}
+
+/// `\\?\ACPI#AUI1712#4&e6d88bd&0#{guid}` -> `ACPI\AUI1712\4&e6d88bd&0`.
+fn instance_id_from_interface_path(path: &str) -> Option<String> {
+    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let end = path.rfind("#{").unwrap_or(path.len());
+    let instance_id = path[..end].replace('#', "\\");
+    if instance_id.is_empty() {
+        None
+    } else {
+        Some(instance_id)
+    }
+}
+
+/// ACPI devices with a vendor-specific ID are integrated pointing devices
+/// (laptop touchpads). Generic PS/2 mouse IDs (PNP0Fxx) are not classified
+/// here so a real PS/2 mouse keeps using the mouse section.
+fn is_acpi_builtin_pointing_device(instance_id: &str) -> bool {
+    let mut parts = instance_id.split('\\');
+    let enumerator = parts.next().unwrap_or("");
+    let hardware_id = parts.next().unwrap_or("");
+    enumerator.eq_ignore_ascii_case("ACPI")
+        && !hardware_id.is_empty()
+        && !hardware_id.to_ascii_uppercase().starts_with("PNP0F")
+}
+
+unsafe fn raw_device_name(handle: usize) -> Option<String> {
     let mut size = 0u32;
     let first = GetRawInputDeviceInfoW(
         handle as HANDLE,
@@ -792,7 +1033,7 @@ unsafe fn classify_raw_device(handle: usize) -> DeviceKind {
         &mut size,
     );
     if first == u32::MAX || size == 0 {
-        return DeviceKind::Unknown;
+        return None;
     }
 
     let mut buffer = vec![0u16; size as usize];
@@ -804,20 +1045,310 @@ unsafe fn classify_raw_device(handle: usize) -> DeviceKind {
         &mut size,
     );
     if copied == u32::MAX || copied == 0 {
-        return DeviceKind::Unknown;
+        return None;
     }
 
     let len = (copied as usize).min(buffer.len());
     let name = String::from_utf16_lossy(&buffer[..len]);
-    let name = name.trim_end_matches('\0');
+    Some(name.trim_end_matches('\0').to_string())
+}
 
-    match TOUCHPAD_PATTERNS.get() {
-        Some(patterns) => device_kind_from_name(name, patterns),
-        None => {
-            let defaults = default_touchpad_patterns();
-            device_kind_from_name(name, &defaults)
+unsafe fn raw_device_info(handle: usize) -> Option<RidDeviceInfo> {
+    let mut info: RidDeviceInfo = std::mem::zeroed();
+    info.cb_size = size_of::<RidDeviceInfo>() as u32;
+    let mut size = info.cb_size;
+    let copied = GetRawInputDeviceInfoW(
+        handle as HANDLE,
+        RIDI_DEVICEINFO,
+        &mut info as *mut _ as *mut c_void,
+        &mut size,
+    );
+    if copied == u32::MAX || copied == 0 {
+        None
+    } else {
+        Some(info)
+    }
+}
+
+fn is_precision_touchpad_info(info: &RidDeviceInfo) -> bool {
+    info.dw_type == RIM_TYPEHID
+        && info.hid.usage_page == HID_USAGE_PAGE_DIGITIZER
+        && info.hid.usage == HID_USAGE_DIGITIZER_TOUCH_PAD
+}
+
+struct DeviceInfoSet {
+    handle: *mut c_void,
+    data: SpDevInfoData,
+}
+
+impl DeviceInfoSet {
+    unsafe fn property(&self, key: &DevPropKey) -> Option<(u32, Vec<u8>)> {
+        let mut property_type = 0u32;
+        let mut required = 0u32;
+        // First call asks for the required buffer size.
+        let _ = SetupDiGetDevicePropertyW(
+            self.handle,
+            &self.data,
+            key,
+            &mut property_type,
+            ptr::null_mut(),
+            0,
+            &mut required,
+            0,
+        );
+        if required == 0 {
+            return None;
+        }
+
+        let mut buffer = vec![0u8; required as usize];
+        let ok = SetupDiGetDevicePropertyW(
+            self.handle,
+            &self.data,
+            key,
+            &mut property_type,
+            buffer.as_mut_ptr(),
+            required,
+            &mut required,
+            0,
+        );
+        if ok == 0 {
+            return None;
+        }
+        buffer.truncate((required as usize).min(buffer.len()));
+        Some((property_type, buffer))
+    }
+
+    unsafe fn container_id(&self) -> Option<Guid> {
+        let (property_type, bytes) = self.property(&DEVPKEY_DEVICE_CONTAINERID)?;
+        if property_type == DEVPROP_TYPE_GUID {
+            decode_property_guid(&bytes)
+        } else {
+            None
         }
     }
+}
+
+impl Drop for DeviceInfoSet {
+    fn drop(&mut self) {
+        unsafe {
+            SetupDiDestroyDeviceInfoList(self.handle);
+        }
+    }
+}
+
+unsafe fn open_device_info(path: &str) -> Option<DeviceInfoSet> {
+    let instance_id = instance_id_from_interface_path(path)?;
+    let handle = SetupDiCreateDeviceInfoList(ptr::null(), ptr::null_mut());
+    if handle.is_null() || handle == (-1isize) as *mut c_void {
+        return None;
+    }
+    let mut device = DeviceInfoSet {
+        handle,
+        data: SpDevInfoData {
+            cb_size: size_of::<SpDevInfoData>() as u32,
+            class_guid: Guid {
+                data1: 0,
+                data2: 0,
+                data3: 0,
+                data4: [0; 8],
+            },
+            dev_inst: 0,
+            reserved: 0,
+        },
+    };
+    let wide_id = wide(&instance_id);
+    if SetupDiOpenDeviceInfoW(
+        device.handle,
+        wide_id.as_ptr(),
+        ptr::null_mut(),
+        0,
+        &mut device.data,
+    ) == 0
+    {
+        return None;
+    }
+    Some(device)
+}
+
+fn utf16_units(bytes: &[u8]) -> Vec<u16> {
+    bytes
+        .chunks_exact(2)
+        .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+        .collect()
+}
+
+fn decode_property_string(bytes: &[u8]) -> Option<String> {
+    let units = utf16_units(bytes);
+    let len = units.iter().position(|&unit| unit == 0).unwrap_or(units.len());
+    if len == 0 {
+        None
+    } else {
+        Some(String::from_utf16_lossy(&units[..len]))
+    }
+}
+
+/// A REG_MULTI_SZ-like DEVPROP_TYPE_STRING_LIST: NUL-separated strings ending
+/// with an empty string.
+fn decode_property_string_list(bytes: &[u8]) -> Vec<String> {
+    let units = utf16_units(bytes);
+    let mut result = Vec::new();
+    let mut start = 0usize;
+    for (index, &unit) in units.iter().enumerate() {
+        if unit == 0 {
+            if index > start {
+                result.push(String::from_utf16_lossy(&units[start..index]));
+            }
+            start = index + 1;
+        }
+    }
+    if start < units.len() {
+        result.push(String::from_utf16_lossy(&units[start..]));
+    }
+    result
+}
+
+fn decode_property_guid(bytes: &[u8]) -> Option<Guid> {
+    if bytes.len() < 16 {
+        return None;
+    }
+    Some(Guid {
+        data1: u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+        data2: u16::from_le_bytes([bytes[4], bytes[5]]),
+        data3: u16::from_le_bytes([bytes[6], bytes[7]]),
+        data4: [
+            bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15],
+        ],
+    })
+}
+
+unsafe fn device_container_id_for_path(path: &str) -> Option<Guid> {
+    open_device_info(path)?.container_id()
+}
+
+unsafe fn query_device_identity(path: &str) -> DeviceIdentity {
+    let mut identity = DeviceIdentity {
+        raw_name: path.to_string(),
+        ..DeviceIdentity::default()
+    };
+    let Some(instance_id) = instance_id_from_interface_path(path) else {
+        return identity;
+    };
+    identity.acpi_builtin = is_acpi_builtin_pointing_device(&instance_id);
+
+    let Some(device) = open_device_info(path) else {
+        return identity;
+    };
+
+    for key in [&DEVPKEY_DEVICE_DEVICEDESC, &DEVPKEY_DEVICE_FRIENDLYNAME] {
+        if let Some((property_type, bytes)) = device.property(key) {
+            if property_type == DEVPROP_TYPE_STRING {
+                if let Some(text) = decode_property_string(&bytes) {
+                    identity.descriptions.push(text);
+                }
+            }
+        }
+    }
+    for key in [&DEVPKEY_DEVICE_HARDWAREIDS, &DEVPKEY_DEVICE_COMPATIBLEIDS] {
+        if let Some((property_type, bytes)) = device.property(key) {
+            if property_type == DEVPROP_TYPE_STRING_LIST {
+                let values = decode_property_string_list(&bytes);
+                if key.pid == DEVPKEY_DEVICE_HARDWAREIDS.pid {
+                    identity.hardware_ids.extend(values);
+                } else {
+                    identity.compatible_ids.extend(values);
+                }
+            }
+        }
+    }
+
+    if let Some(container) = device.container_id() {
+        if let Some(ptp_containers) = PTP_CONTAINERS.get() {
+            identity.shares_ptp_container = ptp_containers.contains(&container);
+        }
+    }
+
+    identity
+}
+
+unsafe fn list_raw_devices() -> Vec<RawInputDeviceList> {
+    let item_size = size_of::<RawInputDeviceList>() as u32;
+    let mut count = 0u32;
+    if GetRawInputDeviceList(ptr::null_mut(), &mut count, item_size) != 0 || count == 0 {
+        return Vec::new();
+    }
+
+    let mut devices = vec![
+        RawInputDeviceList {
+            h_device: ptr::null_mut(),
+            dw_type: 0,
+        };
+        count as usize
+    ];
+    let mut listed = count;
+    if GetRawInputDeviceList(devices.as_mut_ptr(), &mut listed, item_size) == u32::MAX {
+        return Vec::new();
+    }
+    devices.truncate(listed as usize);
+    devices
+}
+
+/// Look for a Windows Precision Touchpad digitizer HID collection (usage page
+/// 0x0D, usage 0x05) and remember the PnP containers that own one.
+unsafe fn detect_precision_touchpads() -> (bool, Vec<Guid>) {
+    let mut found = false;
+    let mut containers = Vec::new();
+    for device in list_raw_devices() {
+        if device.dw_type != RIM_TYPEHID {
+            continue;
+        }
+        let handle = device.h_device as usize;
+        let Some(info) = raw_device_info(handle) else {
+            continue;
+        };
+        if !is_precision_touchpad_info(&info) {
+            continue;
+        }
+        found = true;
+        if let Some(name) = raw_device_name(handle) {
+            if let Some(container) = device_container_id_for_path(&name) {
+                if !containers.contains(&container) {
+                    containers.push(container);
+                }
+            }
+        }
+    }
+    (found, containers)
+}
+
+/// Classify every currently attached mouse device before the low-level hook is
+/// installed, so the time-critical hook callback only reads the cache instead
+/// of querying PnP properties on its first button event.
+unsafe fn warm_raw_device_cache() {
+    let state = &mut *ptr::addr_of_mut!(RAW_STATE);
+    for device in list_raw_devices() {
+        if device.dw_type == RIM_TYPEMOUSE {
+            let _ = state.device_for_handle(device.h_device as usize);
+        }
+    }
+}
+
+unsafe fn classify_raw_device(handle: usize) -> DeviceKind {
+    if handle == 0 {
+        return null_handle_device(HAS_PRECISION_TOUCHPAD.load(Ordering::Relaxed));
+    }
+
+    let Some(name) = raw_device_name(handle) else {
+        return DeviceKind::Unknown;
+    };
+
+    if let Some(info) = raw_device_info(handle) {
+        if is_precision_touchpad_info(&info) {
+            return DeviceKind::Touchpad;
+        }
+    }
+
+    let identity = query_device_identity(&name);
+    identity.classify(touchpad_patterns())
 }
 
 const DEVICE_CACHE_SIZE: usize = 16;
@@ -857,6 +1388,12 @@ impl RawState {
     }
 
     fn device_for_handle(&mut self, handle: usize) -> DeviceKind {
+        // Precision touchpad events carry a NULL handle. Do not put that
+        // pseudo-handle in the cache: classification is global and explicit.
+        if handle == 0 {
+            return null_handle_device(HAS_PRECISION_TOUCHPAD.load(Ordering::Relaxed));
+        }
+
         for entry in &self.cache[..self.cache_len] {
             if entry.0 == handle {
                 return entry.1;
@@ -887,12 +1424,20 @@ impl RawState {
         }
     }
 
-    fn device_for(&self, button: Button, down: bool, hook_time: u32) -> DeviceKind {
+    /// Device of a hook event. When WM_INPUT for the same event was already
+    /// dispatched, its matching raw button record is consumed once and gives
+    /// the exact device. Otherwise the most recently observed raw device is
+    /// used, which is correct as long as the pointer was moved with the device
+    /// being clicked.
+    fn device_for(&mut self, button: Button, down: bool, hook_time: u32) -> DeviceKind {
         let slot = usize::from(down);
-        let raw_device = self.last_button_device[button.index()][slot];
-        let raw_time = self.last_button_time[button.index()][slot];
+        let index = button.index();
+        let raw_device = self.last_button_device[index][slot];
+        let raw_time = self.last_button_time[index][slot];
 
-        if raw_device != DeviceKind::Unknown && hook_time.saturating_sub(raw_time) <= 100 {
+        if raw_device != DeviceKind::Unknown && hook_time.abs_diff(raw_time) <= 100 {
+            self.last_button_device[index][slot] = DeviceKind::Unknown;
+            self.last_button_time[index][slot] = 0;
             raw_device
         } else {
             self.last_device
@@ -1076,7 +1621,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: usize, lparam: isize) ->
     match event {
         Event::Down(source) => {
             let device = {
-                let state = &*ptr::addr_of!(RAW_STATE);
+                let state = &mut *ptr::addr_of_mut!(RAW_STATE);
                 state.device_for(source, true, info.time)
             };
             match mapper.down(source, device) {
@@ -1275,6 +1820,11 @@ fn main() {
     let _ = TOUCHPAD_PATTERNS.set(config.touchpad_patterns);
 
     unsafe {
+        let (has_precision_touchpad, ptp_containers) = detect_precision_touchpads();
+        HAS_PRECISION_TOUCHPAD.store(has_precision_touchpad, Ordering::Relaxed);
+        let _ = PTP_CONTAINERS.set(ptp_containers);
+        warm_raw_device_cache();
+
         MAPPER = Mapper::with_device_mappings(config.global, config.mouse, config.touchpad);
 
         // Raw Input (WM_INPUT) is a separate path that user mode cannot block.
@@ -1509,6 +2059,128 @@ mod tests {
         assert_eq!(
             device_kind_from_name("Logitech mouse", &patterns),
             DeviceKind::Mouse
+        );
+    }
+
+    #[test]
+    fn null_handle_is_touchpad_only_with_precision_touchpad() {
+        assert_eq!(null_handle_device(true), DeviceKind::Touchpad);
+        assert_eq!(null_handle_device(false), DeviceKind::Unknown);
+    }
+
+    #[test]
+    fn extracts_instance_ids_from_raw_interface_paths() {
+        assert_eq!(
+            instance_id_from_interface_path(
+                r"\\?\ACPI#AUI1712#4&e6d88bd&0#{378de44c-56ef-11d1-bc8c-00a0c91405dd}"
+            )
+            .as_deref(),
+            Some(r"ACPI\AUI1712\4&e6d88bd&0")
+        );
+        assert_eq!(
+            instance_id_from_interface_path(
+                r"\\?\HID#VID_30FA&PID_1040&MI_00#7&36397512&0&0000#{378de44c-56ef-11d1-bc8c-00a0c91405dd}"
+            )
+            .as_deref(),
+            Some(r"HID\VID_30FA&PID_1040&MI_00\7&36397512&0&0000")
+        );
+        assert_eq!(instance_id_from_interface_path(""), None);
+    }
+
+    #[test]
+    fn acpi_vendor_pointing_device_is_touchpad_but_generic_ps2_mouse_is_not() {
+        assert!(is_acpi_builtin_pointing_device(
+            r"ACPI\AUI1712\4&e6d88bd&0"
+        ));
+        assert!(is_acpi_builtin_pointing_device(
+            r"ACPI\ETD0B00\4&1234&0"
+        ));
+        assert!(!is_acpi_builtin_pointing_device(
+            r"ACPI\PNP0F03\4&1d401fb5&0"
+        ));
+        assert!(!is_acpi_builtin_pointing_device(
+            r"ACPI\PNP0F13\4&1d401fb5&0"
+        ));
+        assert!(!is_acpi_builtin_pointing_device(
+            r"HID\VID_30FA&PID_1040&MI_00\7&36397512&0&0000"
+        ));
+    }
+
+    #[test]
+    fn pnp_description_identifies_touchpad_without_known_vendor_pattern() {
+        let patterns = default_touchpad_patterns();
+        // Example: an Alps touchpad enumerated as ACPI\AUI1712. The raw name
+        // has no "alps" substring; Windows reports "Alps Pointing-device" as
+        // the PnP device description.
+        let identity = DeviceIdentity {
+            raw_name: r"\\?\ACPI#AUI1712#4&e6d88bd&0#{378de44c-56ef-11d1-bc8c-00a0c91405dd}"
+                .to_string(),
+            descriptions: vec!["Alps Pointing-device".to_string()],
+            hardware_ids: vec!["ACPI\\AUI1712".to_string()],
+            ..DeviceIdentity::default()
+        };
+        assert_eq!(identity.classify(&patterns), DeviceKind::Touchpad);
+    }
+
+    #[test]
+    fn generic_hid_mouse_with_no_touchpad_signals_stays_mouse() {
+        let patterns = default_touchpad_patterns();
+        let identity = DeviceIdentity {
+            raw_name: r"\\?\HID#VID_046D&PID_C077#7&1&0&0000#{378de44c-56ef-11d1-bc8c-00a0c91405dd}"
+                .to_string(),
+            descriptions: vec!["HID-compliant mouse".to_string()],
+            hardware_ids: vec![
+                "HID\\VID_046D&PID_C077&REV_7200".to_string(),
+                "HID_DEVICE_SYSTEM_MOUSE".to_string(),
+            ],
+            ..DeviceIdentity::default()
+        };
+        assert_eq!(identity.classify(&patterns), DeviceKind::Mouse);
+    }
+
+    #[test]
+    fn shares_precision_touchpad_container_is_touchpad() {
+        let identity = DeviceIdentity {
+            raw_name: r"\\?\HID#VID_1234&PID_5678#7&1&0&0000".to_string(),
+            descriptions: vec!["HID-compliant mouse".to_string()],
+            shares_ptp_container: true,
+            ..DeviceIdentity::default()
+        };
+        assert_eq!(identity.classify(&[]), DeviceKind::Touchpad);
+    }
+
+    #[test]
+    fn custom_patterns_also_match_pnp_descriptions() {
+        let identity = DeviceIdentity {
+            raw_name: r"\\?\HID#VID_1234&PID_5678#7&1&0&0000".to_string(),
+            descriptions: vec!["Acme MY PAD 2000".to_string()],
+            ..DeviceIdentity::default()
+        };
+        assert_eq!(
+            identity.classify(&["my pad".to_string()]),
+            DeviceKind::Touchpad
+        );
+        assert_eq!(
+            identity.classify(&["other pad".to_string()]),
+            DeviceKind::Mouse
+        );
+    }
+
+    #[test]
+    fn decodes_device_property_strings_and_lists() {
+        let single: Vec<u8> = "Mouse\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(decode_property_string(&single).as_deref(), Some("Mouse"));
+
+        let list: Vec<u8> = "HID\\A\0HID\\B\0\0"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(
+            decode_property_string_list(&list),
+            vec!["HID\\A".to_string(), "HID\\B".to_string()]
         );
     }
 
@@ -1789,6 +2461,14 @@ mod tests {
         assert_eq!(offset_of!(WndClassW, lpfn_wnd_proc), 8);
         assert_eq!(offset_of!(WndClassW, h_instance), 24);
         assert_eq!(offset_of!(WndClassW, lpsz_class_name), 64);
+
+        assert_eq!(size_of::<RawInputDeviceList>(), 16);
+        assert_eq!(offset_of!(RawInputDeviceList, dw_type), 8);
+
+        assert_eq!(size_of::<RidDeviceInfo>(), 32);
+        assert_eq!(offset_of!(RidDeviceInfo, hid), 8);
+        assert_eq!(offset_of!(RidDeviceInfoHid, usage_page), 12);
+        assert_eq!(offset_of!(RidDeviceInfoHid, usage), 14);
     }
 }
 

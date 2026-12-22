@@ -2,7 +2,7 @@
 
 Remapeador global de botones del ratón para Windows 11. Un `.exe` pequeño y portable, sin ventana, consola, bandeja del sistema, servicios, drivers propios, red ni telemetría.
 
-![Botones del ratón](mouse-buttons.jpg)
+![Botones del ratón](mouse-buttons.png)
 
 TinyMouse se ejecuta elevado para que el hook también reciba la entrada dirigida a ventanas de administrador. Al iniciarlo a mano, Windows pedirá UAC. Para que arranque con Windows sin UAC, `startup-add.vbs` crea una tarea programada con privilegios máximos.
 
@@ -10,7 +10,7 @@ TinyMouse se ejecuta elevado para que el hook también reciba la entrada dirigid
 
 - Remapea `LButton`, `RButton`, `MButton`, `XButton1` y `XButton2`.
 - Permite mapeos globales o distintos para ratón y touchpad (`[Remapping]`, `[Mouse]`, `[Touchpad]`).
-- Identifica el touchpad con Raw Input (`WM_INPUT`) y patrones configurables.
+- Distingue touchpad y ratón automáticamente en cualquier PC (precision touchpads, touchpads ACPI integrados y patrones PnP configurables).
 - Permite desactivar botones con `Disabled` o `None`.
 - Se auto-eleva con UAC si el proceso no es administrador.
 - Arranque con Windows mediante una tarea programada elevada, sin UAC al iniciar sesión.
@@ -20,7 +20,7 @@ TinyMouse se ejecuta elevado para que el hook también reciba la entrada dirigid
 - No remapea los eventos que él mismo inyecta (`LLMHF_INJECTED`), evitando recursión.
 - Instancia única por sesión.
 - Configuración relativa al ejecutable, no al directorio de trabajo.
-- Cero dependencias de crates.
+- Cero dependencias de crates (el instalador usa `sevenz-rust` solo para descomprimir el paquete `.7z`).
 
 ## Requisitos
 
@@ -84,21 +84,37 @@ Nombres válidos: `LButton`, `RButton`, `MButton`, `XButton1`, `XButton2`.
 ### Identificación del touchpad
 
 Windows no le dice a `WH_MOUSE_LL` de qué dispositivo viene cada clic. TinyMouse
-abre una ventana oculta que recibe `WM_INPUT` y clasifica el nombre interno del
-dispositivo. Por defecto reconoce nombres que contengan `touchpad`, `trackpad`,
-`synaptics`, `elan`, `alps`, etc., o los VID habituales (`VID_04F3`,
-`VID_06CB`, ...).
+abre una ventana oculta que recibe `WM_INPUT` y clasifica cada dispositivo con
+varias señales, sin ajustes por PC:
 
-Si tu touchpad no se reconoce, añade tus patrones en `[Devices]`:
+1. **Precision touchpad:** Windows entrega sus clics crudos con `hDevice = NULL`;
+   si existe la colección HID de digitador táctil (página `0x0D`, uso `0x05`),
+   esas entradas se clasifican como touchpad. También se reconocen los
+   dispositivos que comparten contenedor PnP con ese digitador.
+2. **Touchpads ACPI integrados:** los dispositivos enumerados como `ACPI\...`
+   con un hardware ID de fabricante (por ejemplo `ACPI\AUI1712` de Alps,
+   `ACPI\ETD...` de ELAN o `ACPI\SYNA...` de Synaptics) se clasifican como
+   touchpad. Un ratón PS/2 genérico (`ACPI\PNP0F03`, `ACPI\PNP0F13`) sigue
+   siendo ratón.
+3. **Descripción PnP y patrones:** se compara el nombre interno del dispositivo,
+   su descripción PnP (`Alps Pointing-device`, `Synaptics TouchPad`, etc.),
+   sus hardware IDs y sus compatible IDs con los patrones por defecto
+   (`touchpad`, `trackpad`, `clickpad`, `pointing device`, `synaptics`, `elan`,
+   `etd`, `alps`, `aui`, `cirque`, `goodix`, `focaltech`, `VID_04F3`,
+   `VID_06CB`, ...). Los patrones no distinguen mayúsculas.
+
+Si un touchpad antiguo muy genérico no se reconoce, añade una subcadena suya en
+`[Devices]`:
 
 ```ini
 [Devices]
-TouchpadMatch=VID_1234, mi touchpad
+TouchpadMatch=mi touchpad, VID_1234
 ```
 
-Las entradas se separan con comas (no con `;`, que inicia un comentario) y no
-distinguen mayúsculas. Si defines `TouchpadMatch`, sustituye la lista por
-defecto.
+Las entradas se separan con comas (no con `;`, que inicia un comentario) y se
+comparan con todas las cadenas anteriores. Si defines `TouchpadMatch`,
+sustituye la lista por defecto (la detección por precision touchpad y ACPI
+sigue activa).
 
 ## Administrador y UAC
 
@@ -144,7 +160,7 @@ Evita cerrarlo desde el Administrador de tareas salvo que sea necesario: una ter
 
 `WH_MOUSE_LL` consume los mensajes clásicos del ratón, incluidos los que van a ventanas elevadas cuando TinyMouse corre como administrador. **Raw Input no se puede bloquear desde modo usuario**, ni siquiera elevado: `WM_INPUT` llega por una ruta HID distinta. Lo mismo ocurre con DirectInput y con muchos sistemas anti-cheat.
 
-TinyMouse usa Raw Input solo para **identificar** el dispositivo que generó cada botón. La ventana oculta nunca bloquea ni reescribe `WM_INPUT`; la supresión y la inyección siguen ocurriendo en el hook. La correlación entre ambos caminos es heurística: si cambias de ratón a touchpad justo antes de pulsar, el primer evento puede atribuirse al dispositivo anterior. A partir de ahí, el resto se clasifica correctamente.
+TinyMouse usa Raw Input solo para **identificar** el dispositivo que generó cada botón. La ventana oculta nunca bloquea ni reescribe `WM_INPUT`; la supresión y la inyección siguen ocurriendo en el hook. La correlación entre ambos caminos es heurística: si cambias de ratón a touchpad justo antes de pulsar, el primer evento puede atribuirse al dispositivo anterior. A partir de ahí, el resto se clasifica correctamente. Los precision touchpad se reconocen por su `hDevice = NULL` y las colecciones HID de digitador táctil; el resto de touchpads por su identidad PnP/ACPI.
 
 Para una interceptación fiable por dispositivo haría falta un driver de filtro HID firmado. Este repositorio **no incluye ni va a incluir un driver**. Para dejar preparado un posible trabajo futuro, [docs/RAW-INPUT-DRIVER.md](docs/RAW-INPUT-DRIVER.md) documenta el puente:
 
@@ -168,7 +184,41 @@ Copy-Item .\target\release\TinyMouse.exe .\TinyMouse.exe -Force
 
 El repositorio incluye un `TinyMouse.exe` ya compilado. El binario incluido se generó con el target `x86_64-pc-windows-gnu`; el código también compila con MSVC.
 
-El workflow de GitHub Actions ejecuta los tests, compila en `windows-latest` con MSVC y CRT estático (`+crt-static`), y publica un artefacto `TinyMouse-windows-x64` con el ejecutable y los archivos de runtime.
+`build.rs` incrusta `icon.ico` en el ejecutable. En lugar de depender de `windres` o `rc.exe` (que no vienen con Rust), genera el objeto COFF con la sección `.rsrc` y se lo pasa al enlazador, que rellena el directorio de recursos del PE. Funciona igual con GNU y con MSVC, y no añade dependencias.
+
+El workflow de GitHub Actions ejecuta los tests, compila en `windows-latest` con MSVC y CRT estático (`+crt-static`), y publica un artefacto `TinyMouse-windows-x64` con el ejecutable, el instalador y los archivos de runtime.
+
+### Instalador
+
+`installer/` es un crate independiente que produce `TinyMouse-Setup.exe`. Es un
+instalador Win32 nativo y autocontenido: incrusta `installer-config.ini`,
+`uninstaller-config.ini` y un paquete `payload.7z` (generado desde
+`installer/payload/`) con `TinyMouse.exe`, `config.ini`, los tres `.vbs`,
+`LICENSE` y `mouse-buttons.png`.
+
+- Si `%USER%\AppData\Local\TinyMouse\` no existe, pide UAC, muestra «Instalando
+  TinyMouse», espera 3 segundos (`time.sleep(3)` de la página), extrae el
+  paquete con una barra de progreso por archivos, espera otros 3 segundos y
+  muestra el aviso; después ofrece iniciar con Windows y abrir la carpeta de
+  instalación. `%USER%` equivale a `%USERPROFILE%`.
+- Si ya existe, `if %USER%\AppData\Local\TinyMouse\ exists: goto
+  uninstaller-config.ini` muestra el desinstalador: **Reinstalar** (aviso, borrado
+  con barra, espera 2 s, nueva extracción, espera 3 s y página final) o
+  **Desinstalar** (cierre de TinyMouse, borrado con barra, espera 3 s y
+  «Desinstalación completada.»).
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\installer\build.ps1
+```
+
+El resultado queda en `dist\TinyMouse-Setup.exe`. El script compila TinyMouse,
+actualiza `installer/payload/TinyMouse.exe`, comprime la carpeta
+`installer/payload` en `installer/payload.7z` con 7-Zip, ejecuta los tests del
+instalador y compila el setup. Los detalles del formato de
+`installer-config.ini` y `uninstaller-config.ini` (incluidos `if ... exists:
+goto ...`, `install-payload`, `delete=`, `%BUTTON%`, `%BACKBUTTON%` y
+`time.sleep(N)`) y de los pasos manuales están en
+[installer/README.md](installer/README.md).
 
 ## Estructura
 
@@ -181,8 +231,33 @@ El workflow de GitHub Actions ejecuta los tests, compila en `windows-latest` con
 ├── .gitignore
 ├── Cargo.toml
 ├── Cargo.lock
+├── build.rs
+├── icon.ico
 ├── docs/
 │   └── RAW-INPUT-DRIVER.md
+├── installer/
+│   ├── Cargo.toml
+│   ├── Cargo.lock
+│   ├── build.rs
+│   ├── installer-config.ini
+│   ├── uninstaller-config.ini
+│   ├── install-icon.ico
+│   ├── payload.7z
+│   ├── payload/
+│   │   ├── TinyMouse.exe
+│   │   ├── config.ini
+│   │   ├── close.vbs
+│   │   ├── startup-add.vbs
+│   │   ├── startup-remove.vbs
+│   │   ├── LICENSE
+│   │   └── mouse-buttons.png
+│   ├── make-payload.ps1
+│   ├── build.ps1
+│   ├── README.md
+│   └── src/
+│       ├── main.rs
+│       ├── config.rs
+│       └── extract.rs
 ├── src/
 │   └── main.rs
 ├── TinyMouse.exe
@@ -190,12 +265,12 @@ El workflow de GitHub Actions ejecuta los tests, compila en `windows-latest` con
 ├── close.vbs
 ├── startup-add.vbs
 ├── startup-remove.vbs
-├── mouse-buttons.jpg
+├── mouse-buttons.png
 ├── LICENSE
 └── README.md
 ```
 
-`mouse-buttons.jpg` es solo una referencia visual; no es necesario para ejecutar TinyMouse.
+`mouse-buttons.png` es una referencia visual que también se incluye en el paquete del instalador.
 
 ## Cómo funciona
 
@@ -214,7 +289,7 @@ El callback del hook solo hace trabajo mínimo y una entrega a la cola. Así se 
 ## Limitaciones
 
 - **Raw Input, DirectInput y anti-cheat:** el hook no puede bloquear esa ruta. Haría falta un driver de filtro HID firmado, que este proyecto no incluye.
-- **Clasificación por dispositivo:** es heurística. El primer evento después de cambiar de ratón a touchpad (o al revés) puede usar la sección del dispositivo anterior. Si el touchpad no se reconoce, se aplica `[Remapping]`; ajusta `[Devices] TouchpadMatch`.
+- **Clasificación por dispositivo:** el primer evento después de cambiar de ratón a touchpad (o al revés) sin mover antes el puntero puede usar la sección del dispositivo anterior. Los precision touchpad (Windows los reporta con `hDevice = NULL`) y los touchpads ACPI integrados se reconocen sin configuración; si un touchpad antiguo muy genérico no se reconoce, se aplica `[Remapping]`; ajusta `[Devices] TouchpadMatch`.
 - **Orden de hooks:** si otra aplicación instala un hook global después de TinyMouse, su callback puede ejecutarse antes. TinyMouse solo puede neutralizar los eventos que recibe.
 - **Escritorio seguro:** UAC, pantalla de bloqueo y otras sesiones no están cubiertas.
 - **Terminación forzada:** si matas el proceso desde el Administrador de tareas, no se ejecuta la limpieza de botones sintéticos.
@@ -225,11 +300,12 @@ El callback del hook solo hace trabajo mínimo y una entrega a la cola. Así se 
 
 ## Verificación
 
-- `cargo test`: 27 tests de configuración global y por dispositivo, clasificación de touchpad, estados, `Disabled`, flags de `SendInput` y layouts ABI x64.
+- `cargo test`: 35 tests de configuración global y por dispositivo, clasificación de touchpad (precision touchpad, ACPI, descripción PnP y patrones), estados, `Disabled`, flags de `SendInput` y layouts ABI x64.
+- `cargo test --manifest-path installer/Cargo.toml`: 27 tests del parser de `installer-config.ini` y `uninstaller-config.ini` (incluidos `if ... exists: goto ...`, botones propios, `%BACKBUTTON%`, `install-payload`, `delete=` y `time.sleep(N)`), expansión de variables, rutas seguras, extracción real de `payload.7z` (7 archivos, incluido `mouse-buttons.png`) con progreso por archivo y borrado recursivo con progreso (incluidos archivos de solo lectura y procesos en ejecución en la carpeta). Los tests de las configuraciones incrustadas solo comprueban que son válidas, para que editar los `.ini` no rompa la compilación.
 - Prueba instrumentada: el hook consumió `XButton1` y una ventana de prueba solo recibió `MButton`; el botón original no llegó.
 - Configuración vacía: el proceso termina sin pedir UAC.
 - Consumo observado: ~5 MB de working set y ~1 MB privado en reposo.
-- El binario importa solo DLLs del sistema (`KERNEL32`, `USER32`, `ADVAPI32`, `SHELL32`, `msvcrt`, `ntdll`, `api-ms-win-core-synch`).
+- El binario importa solo DLLs del sistema (`KERNEL32`, `USER32`, `ADVAPI32`, `SHELL32`, `SETUPAPI`, `msvcrt`, `ntdll`, `api-ms-win-core-synch`).
 
 La ejecución elevada y la creación de la tarea con privilegios máximos requieren una sesión de administrador y no se pueden validar en un entorno sin elevación.
 
